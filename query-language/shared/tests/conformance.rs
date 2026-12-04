@@ -140,6 +140,37 @@ async fn production_adapters_execute_reads_and_shared_transactional_writes() {
 }
 
 #[tokio::test]
+async fn return_of_a_relationship_id_names_the_relationship() {
+    let corpus = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("query-language/cypher/tck/upstream");
+    for (engine, adapter) in [
+        ("legacy", legacy::adapter(&corpus)),
+        ("experimental", experimental::adapter(&corpus)),
+    ] {
+        let mut session = adapter.create().await.expect("create isolated graph");
+        adapter.fixture(&mut session, &Kind::EmptyGraph).await.expect("empty fixture");
+        adapter.parameters(&mut session, &BTreeMap::new()).await.expect("empty parameters");
+        let create = "CREATE (a:E {id: 1})-[:R {id: 77, w: 6}]->(b:E {id: 2})";
+        adapter.execute(&mut session, create, 1).await.expect("create");
+        let query = "MATCH (s {id: 1})-[r:R]->(d) RETURN d.id AS d, r.id AS rid, r.w AS w";
+        let outcome = adapter.execute(&mut session, query, 2).await.expect("read").outcome;
+        match (engine, outcome) {
+            ("experimental", QueryOutcome::Rows { rows, .. }) => {
+                assert_eq!(rows, vec![vec![Value::Integer(2), Value::Integer(77), Value::Integer(6)]]);
+            }
+            // The legacy engine does not read relationship ids; it must say so
+            // rather than report the bound relationship as an unbound variable.
+            ("legacy", QueryOutcome::Error(error)) => {
+                let error = format!("{error:?}");
+                assert!(error.contains("relationship id properties"), "{error}");
+                assert!(!error.contains("unbound variable"), "{error}");
+            }
+            (engine, outcome) => panic!("{engine}: {outcome:?}"),
+        }
+        adapter.close(session).await.expect("close graph");
+    }
+}
+
+#[tokio::test]
 async fn named_graph_fixture_resolves_extensionless_pinned_scripts() {
     let corpus = tempfile::tempdir().expect("create corpus directory");
     let graph = corpus.path().join("graphs/sample");

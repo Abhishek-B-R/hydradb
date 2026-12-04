@@ -3274,7 +3274,12 @@ fn lower_match_return_rows(
                 continue;
             }
 
-            if let Some(binding) = node_id_expression_binding(expression)? {
+            // `r.id` on a relationship is its `id` property, not a vertex identity.
+            if let Some(binding) = node_id_expression_binding(expression)?.filter(|binding| {
+                !patterns
+                    .iter()
+                    .any(|pattern| matches!(pattern, RowPattern::Edge(edge) if edge.binding.as_ref() == Some(binding)))
+            }) {
                 columns.push(QueryColumn::new(projection_column_name(projection, format!("{binding}.id"))?));
                 projections.push(RowProjection::NodeId { binding });
                 continue;
