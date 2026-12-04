@@ -140,6 +140,49 @@ async fn production_adapters_execute_reads_and_shared_transactional_writes() {
 }
 
 #[tokio::test]
+async fn merge_matches_relationships_that_create_wrote() {
+    let corpus = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("query-language/cypher/tck/upstream");
+    for (engine, adapter) in [
+        ("legacy", legacy::adapter(&corpus)),
+        ("experimental", experimental::adapter(&corpus)),
+    ] {
+        let mut session = adapter.create().await.expect("create isolated graph");
+        adapter.fixture(&mut session, &Kind::EmptyGraph).await.expect("empty fixture");
+        adapter.parameters(&mut session, &BTreeMap::new()).await.expect("empty parameters");
+        macro_rules! weights {
+            ($query:expr) => {
+                match adapter.execute(&mut session, $query, 1).await.expect("execute").outcome {
+                    QueryOutcome::Rows { rows, .. } => rows,
+                    QueryOutcome::Error(error) => panic!("{engine}: {}: {error:?}", $query),
+                }
+            };
+        }
+        let read = "MATCH (s {id: 1})-[r:RELATES]->(d) RETURN r.w AS w ORDER BY w";
+        weights!("CREATE (a:E {id: 1})-[:RELATES {w: 1}]->(b:E {id: 2})");
+        weights!("MERGE (s {id: 1})-[r:RELATES {w: 1}]->(d {id: 2})");
+        assert_eq!(
+            weights!(read),
+            vec![vec![Value::Integer(1)]],
+            "{engine}: an identical MERGE matches"
+        );
+        weights!("MERGE (s {id: 1})-[r:RELATES {w: 2}]->(d {id: 2})");
+        weights!("MERGE (s {id: 1})-[r:RELATES {w: 2}]->(d {id: 2})");
+        assert_eq!(
+            weights!(read),
+            vec![vec![Value::Integer(1)], vec![Value::Integer(2)]],
+            "{engine}: a MERGE with new properties creates one relationship"
+        );
+        weights!("MATCH (s {id: 1})-[r:RELATES {w: 2}]->(d {id: 2}) DELETE r");
+        assert_eq!(
+            weights!(read),
+            vec![vec![Value::Integer(1)]],
+            "{engine}: deleting it keeps the original"
+        );
+        adapter.close(session).await.expect("close graph");
+    }
+}
+
+#[tokio::test]
 async fn named_graph_fixture_resolves_extensionless_pinned_scripts() {
     let corpus = tempfile::tempdir().expect("create corpus directory");
     let graph = corpus.path().join("graphs/sample");

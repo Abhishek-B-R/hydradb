@@ -2891,6 +2891,54 @@ impl GraphShard {
                 dst: *dst,
                 idempotency_key: format!("{}.merge.{}.{}.{}", context.idempotency_key, edge_type, src, dst),
             };
+            // A pair that CREATE gave relationship records is matched against
+            // those records. Writing the pattern's properties onto the pair
+            // instead adds a structural relationship next to them, which the
+            // legacy reader returns as a second row and the experimental
+            // reader never returns at all.
+            if !edge_metadata.properties.is_empty() {
+                let epoch = self.current_epoch(&context.cell_id).await?;
+                let records = self
+                    .relationships_for_edge_at(&context.cell_id, edge_type, *src, *dst, epoch, budget)
+                    .await?;
+                let records = records
+                    .into_iter()
+                    .filter_map(|(relationship, metadata)| relationship.relationship_id.map(|_| metadata))
+                    .collect::<Vec<_>>();
+                if !records.is_empty() {
+                    if records.iter().any(|metadata| {
+                        edge_metadata
+                            .properties
+                            .iter()
+                            .all(|(property, value)| metadata.properties.get(property) == Some(value))
+                    }) {
+                        // Endpoint labels and properties in the pattern still apply.
+                        self.write_edge_with_vertex_metadata(mutation, src_metadata.clone(), dst_metadata.clone())
+                            .await?;
+                        result.noops = result.noops.saturating_add(1);
+                    } else {
+                        // shortcut: the match and the create are two transactions, so two
+                        // concurrent MERGEs of the same new pattern can both create; make it one
+                        // transaction if relationship MERGE needs to be race-free.
+                        let created = self
+                            .create_relationship_with_full_metadata(
+                                mutation,
+                                src_metadata.clone(),
+                                dst_metadata.clone(),
+                                edge_metadata.clone(),
+                            )
+                            .await?;
+                        if created.already_created {
+                            result.noops = result.noops.saturating_add(1);
+                        } else {
+                            result.created_relationships = result.created_relationships.saturating_add(1);
+                        }
+                        result.created_edges = result.created_edges.saturating_add(u64::from(created.structural_edge_inserted));
+                        result.topology_sequence = result.topology_sequence.max(Some(created.epoch));
+                    }
+                    continue;
+                }
+            }
             let commit = if src_metadata.labels.is_empty()
                 && src_metadata.properties.is_empty()
                 && dst_metadata.labels.is_empty()
