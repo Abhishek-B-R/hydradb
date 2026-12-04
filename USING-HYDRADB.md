@@ -194,6 +194,7 @@ Choose a write form deliberately:
 | `CREATE (a {..})-[:R]->(b {..})` | **duplicates the edge every time** | One-shot writes you know run once |
 | `MERGE (a {..})-[:R]->(b {..})` | idempotent — 3 runs, 1 edge | Anything that might re-run |
 | `UNWIND $rows AS row CREATE ...` | idempotent — 3 runs, 1 edge | Bulk seeding |
+| `UNWIND $rows AS row MATCH (s ..), (d ..) CREATE (s)-[:R {id: row.x, ..}]->(d)` | **adds a relationship every time**, even with the same `id` | One-shot writes; use the `MERGE ... SET` batch form to re-run |
 
 Verified: 3× `MERGE` → 1 edge. 3× `UNWIND … CREATE` → 1 edge. 3× plain
 `CREATE` → 3 edges.
@@ -204,6 +205,14 @@ Both rows of the table above are correct; rely on the table, not on intuition
 carried over from either form. In particular, "relationships do not deduplicate"
 applies to **single-statement `CREATE` only**; the batch form deduplicates on
 (src, dst, type) and is safe to re-run.
+
+That holds only while the batch `CREATE` writes a bare relationship. The form
+that gives each relationship its own `id` and properties
+(`UNWIND $rows AS row MATCH (s:Entity {id: row.source_vertex}), (d:Entity {id: row.destination_vertex}) CREATE (s)-[:RELATES {id: row.relationship_vertex, relationship_id: row.relationship_id}]->(d)`)
+creates a new relationship on every run: three runs leave three `RELATES`
+relationships carrying the same `id`, and `count(*)` returns 3. To re-run it
+safely, write it as the `MERGE ... SET` batch form in cypher-compat.md, which
+matches on the relationship `id` and stays at one relationship.
 
 **Prefer `MERGE` or the `UNWIND` batch form for any script that might run
 twice.** If you must use plain `CREATE`, make your seed script delete first.
